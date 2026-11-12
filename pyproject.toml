@@ -21,6 +21,7 @@ classifiers = [
 ]
 dependencies = [
     "PyQt5",
+    "PySide6",
     "alive_progress",
     "dipy",
     "fury>=2.0.0,<3",
@@ -35,7 +36,6 @@ dependencies = [
     "psutil",
     "pygfx>=0.16,<0.18",
     "pylinalg>=0.6.8,<0.7",
-    "pyvista",
     "scikit-image",
     "structure-tensor>=0.3.4",
     "tifffile",
