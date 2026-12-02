@@ -45,7 +45,10 @@ def script() -> None:
     parser.add_argument("--fa-threshold", type=float, default=0.1, help="FA threshold")
     parser.add_argument("--step", type=float, default=0.5, help="Step length in voxels")
     parser.add_argument(
-        "--max-steps", type=int, default=None, help="Max steps per streamline"
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Max steps per direction (default: 10x the largest volume dimension / step)",
     )
     parser.add_argument(
         "--angle", type=float, default=60.0, help="Max turning angle in degrees"
@@ -90,7 +93,8 @@ def script() -> None:
     fa_dir = output_dir / "FA"
     angle_dir = output_dir / angle_folder
     mask_path = params.get("MASK_PATH", None)
-    voxel_size_mm = float(params.get("VOXEL_SIZE", 1000.0)) / 1000.0
+    voxel_size_um = params.get("VOXEL_SIZE")  # None when not set
+    voxel_size_mm = (voxel_size_um or 1.0) / 1000.0
     if voxel_size_mm <= 0:
         print("VOXEL_SIZE must be positive.")
         sys.exit(2)
@@ -113,6 +117,7 @@ def script() -> None:
         angle_threshold=args.angle,
         min_length_pts=args.min_len,
         voxel_sizes_zyx=(voxel_size_mm,) * 3,
+        voxel_size_um=voxel_size_um,
         angle_mode=angle_mode,
         random_seed=args.random_seed,
     )
