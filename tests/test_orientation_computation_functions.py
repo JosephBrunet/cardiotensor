@@ -430,7 +430,7 @@ def test_write_zarr_vector_field_roundtrip_and_restart_marker(tmp_path: Path):
         zarr_store=store,
     )
 
-    reader = DataReader(tmp_path / "eigen_vec.zarr")
+    reader = DataReader(tmp_path / "eigen_vec.ome.zarr")
     loaded = reader.load_volume(start_index=1, end_index=2)
     assert reader.shape == (3, 3, 5, 7)
     np.testing.assert_array_equal(loaded[:, 0], vector_slice)

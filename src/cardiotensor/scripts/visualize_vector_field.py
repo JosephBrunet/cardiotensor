@@ -25,7 +25,8 @@ from cardiotensor.visualization.vector_field import visualize_vector_field
 def _discover_color_folders(output_dir: Path) -> list[str]:
     candidates = []
     for path in sorted(output_dir.iterdir()):
-        if not path.is_dir() or path.name in {"eigen_vec", "eigen_vec.zarr"}:
+        vector_stores = {"eigen_vec", "eigen_vec.zarr", "eigen_vec.ome.zarr"}
+        if not path.is_dir() or path.name in vector_stores:
             continue
         try:
             if any(
@@ -150,7 +151,7 @@ def script():
     # Read configuration
     params = read_conf_file(args.conf_file)
     output_dir = Path(params.get("OUTPUT_PATH", "./output"))
-    voxel_size = params.get("VOXEL_SIZE", 1)
+    voxel_size = params.get("VOXEL_SIZE") or 1.0
     mask_path = params.get("MASK_PATH", None)
 
     output_dir.mkdir(parents=True, exist_ok=True)

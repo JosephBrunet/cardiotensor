@@ -149,3 +149,11 @@ def test_read_conf_file_rejects_no_requested_outputs(tmp_path):
 
     with pytest.raises(ValueError, match="At least one"):
         read_conf_file(conf_file)
+
+
+def test_read_conf_file_leaves_missing_voxel_size_unset(tmp_path):
+    (tmp_path / "images").mkdir()
+    conf_file = tmp_path / "no_voxel.conf"
+    conf_file.write_text("[DATASET]\nIMAGES_PATH = images\n")
+
+    assert read_conf_file(conf_file)["VOXEL_SIZE"] is None

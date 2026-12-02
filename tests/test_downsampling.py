@@ -1,18 +1,17 @@
 from __future__ import annotations
 
-import math
 import importlib
 from pathlib import Path
 
 import numpy as np
 import pytest
+import zarr
 
 from cardiotensor.utils.downsampling import (
     _downsample_vector_axes,
     _process_vector_range,
     downsample_vector_volume,
     downsample_volume,
-    process_vector_block,
 )
 from cardiotensor.utils.image_io import initialize_zarr_vector_field
 
@@ -21,69 +20,9 @@ from cardiotensor.utils.image_io import initialize_zarr_vector_field
 # ---------------------------------------------------------------------------
 
 
-def _write_npy_slices(directory: Path, n: int, shape=(3, 8, 8)) -> list[Path]:
-    """Write n random (3, H, W) .npy slices and return sorted paths."""
-    directory.mkdir(parents=True, exist_ok=True)
-    paths = []
-    for i in range(n):
-        arr = np.random.rand(*shape).astype(np.float32)
-        # normalise so vectors are unit length
-        norms = np.linalg.norm(arr, axis=0, keepdims=True)
-        arr = arr / np.maximum(norms, 1e-12)
-        p = directory / f"slice_{i:04d}.npy"
-        np.save(p, arr)
-        paths.append(p)
-    return sorted(paths)
-
-
-# ---------------------------------------------------------------------------
-# process_vector_block
-# ---------------------------------------------------------------------------
-
-
-def test_process_vector_block_creates_file(tmp_path: Path):
-    H, W = 8, 8
-    bin_factor = 2
-    paths = _write_npy_slices(tmp_path / "input", n=bin_factor)
-    out_dir = tmp_path / "output"
-    process_vector_block(
-        paths, bin_factor=bin_factor, h=H, w=W, output_dir=out_dir, idx=0
-    )
-    out_file = out_dir / "eigen_vec" / "eigen_vec_000000.npy"
-    assert out_file.exists()
-    result = np.load(out_file)
-    assert result.shape == (3, math.ceil(H / bin_factor), math.ceil(W / bin_factor))
-
-
-def test_process_vector_block_skips_existing(tmp_path: Path):
-    H, W = 8, 8
-    bin_factor = 2
-    paths = _write_npy_slices(tmp_path / "input", n=bin_factor)
-    out_dir = tmp_path / "output"
-    out_file = out_dir / "eigen_vec" / "eigen_vec_000000.npy"
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    # Write a sentinel file
-    sentinel = np.zeros((3, H // bin_factor, W // bin_factor), dtype=np.float32)
-    np.save(out_file, sentinel)
-    process_vector_block(
-        paths, bin_factor=bin_factor, h=H, w=W, output_dir=out_dir, idx=0
-    )
-    # File should still be the sentinel (not overwritten)
-    result = np.load(out_file)
-    np.testing.assert_array_equal(result, sentinel)
-
-
-def test_process_vector_block_output_dtype(tmp_path: Path):
-    H, W = 8, 8
-    bin_factor = 2
-    paths = _write_npy_slices(tmp_path / "input", n=bin_factor, shape=(3, H, W))
-    out_dir = tmp_path / "output"
-    process_vector_block(
-        paths, bin_factor=bin_factor, h=H, w=W, output_dir=out_dir, idx=3
-    )
-    out_file = out_dir / "eigen_vec" / "eigen_vec_000003.npy"
-    result = np.load(out_file)
-    assert result.dtype == np.float32
+def _binned_slice(store_path: Path, index: int) -> np.ndarray:
+    """Read one (3, Y, X) slice from a binned Zarr vector store."""
+    return zarr.open_group(store=str(store_path), mode="r")["vectors"][:, index]
 
 
 def test_downsample_vector_axes_does_not_cancel_opposite_signs():
@@ -109,7 +48,9 @@ def test_downsample_vector_volume_reads_zarr(tmp_path: Path):
         store.path, bin_factor=2, output_dir=tmp_path / "downsampled"
     )
 
-    result = np.load(output_path / "eigen_vec_000000.npy")
+    # The binned copy lives inside the source store.
+    assert output_path == store.path / "bin2"
+    result = _binned_slice(output_path, 0)
     assert result.shape == (3, 2, 2)
     np.testing.assert_allclose(result[0], 1.0, atol=1e-6)
     np.testing.assert_allclose(result[1:], 0.0, atol=1e-6)
@@ -132,13 +73,13 @@ def test_downsample_vector_volume_applies_mask_before_binning(tmp_path: Path):
 
     output_dir = tmp_path / "downsampled"
     output_path = downsample_vector_volume(store.path, 2, output_dir)
-    unmasked = np.load(output_path / "eigen_vec_000000.npy")
+    unmasked = _binned_slice(output_path, 0)
     np.testing.assert_allclose(unmasked[:, 1, 1], [0.0, 1.0, 0.0], atol=1e-6)
 
     output_path = downsample_vector_volume(
         store.path, 2, output_dir, mask_path=mask_dir
     )
-    masked = np.load(output_path / "eigen_vec_000000.npy")
+    masked = _binned_slice(output_path, 0)
     np.testing.assert_allclose(masked[:, 0, 0], [1.0, 0.0, 0.0], atol=1e-6)
     np.testing.assert_allclose(masked[:, 1, 1], 0.0, atol=1e-6)
 
@@ -156,20 +97,45 @@ def test_empty_mask_block_skips_vector_read(tmp_path: Path):
         def load_volume(self, *args, **kwargs):
             return np.zeros((1, 2, 2), dtype=np.uint8)
 
+    store = initialize_zarr_vector_field(tmp_path, (1, 2, 2))
     _process_vector_range(
         VectorReader(),
         start_index=0,
         end_index=2,
         bin_factor=2,
-        output_dir=tmp_path,
+        output_store=store,
         output_index=0,
         mask_reader=MaskReader(),
         mask_y_indices=np.array([0, 0, 1, 1]),
         mask_x_indices=np.array([0, 0, 1, 1]),
     )
 
-    result = np.load(tmp_path / "eigen_vec_000000.npy")
-    np.testing.assert_array_equal(result, np.zeros((3, 2, 2), dtype=np.float32))
+    np.testing.assert_array_equal(
+        _binned_slice(store.path, 0), np.zeros((3, 2, 2), dtype=np.float32)
+    )
+    assert store.completed[0]
+
+
+def test_downsample_vector_volume_resumes(tmp_path: Path):
+    store = initialize_zarr_vector_field(tmp_path / "source", (4, 4, 4))
+    vector_slice = np.zeros((3, 4, 4), dtype=np.float32)
+    vector_slice[0] = 1.0
+    for z in range(4):
+        store.write_slice(vector_slice, z)
+    output_dir = tmp_path / "out"
+    output_path = downsample_vector_volume(store.path, 2, output_dir)
+    expected = _binned_slice(output_path, 0)
+
+    # Mark slice 0 as done but corrupt it; mark slice 1 as not done.
+    binned = zarr.open_group(store=str(output_path), mode="a")
+    binned["vectors"][:, 0] = 7.0
+    binned["vectors"][:, 1] = 7.0
+    binned["completed"][1] = False
+
+    # Resuming recomputes only the unfinished slice.
+    downsample_vector_volume(store.path, 2, output_dir)
+    np.testing.assert_array_equal(_binned_slice(output_path, 0), 7.0)
+    np.testing.assert_allclose(_binned_slice(output_path, 1), expected, atol=1e-6)
 
 
 def test_streamline_seed_selection_uses_mask(tmp_path: Path, monkeypatch):
@@ -266,3 +232,26 @@ def test_scalar_downsampling_rebuilds_unmarked_cache(tmp_path: Path):
     assert stale_path.stat().st_size > len(b"stale")
     assert (stale_dir / "FA_000001.tif").exists()
     assert (stale_dir / ".source_complete").exists()
+
+
+def test_vector_store_name_prefers_existing_legacy_store(tmp_path: Path):
+    from cardiotensor.utils.image_io import vector_field_path
+
+    assert vector_field_path(tmp_path, "zarr") == tmp_path / "eigen_vec.ome.zarr"
+    (tmp_path / "eigen_vec.zarr").mkdir()
+    assert vector_field_path(tmp_path, "zarr") == tmp_path / "eigen_vec.zarr"
+
+
+def test_binned_levels_are_listed_in_ome_metadata(tmp_path: Path):
+    store = initialize_zarr_vector_field(tmp_path / "source", (4, 4, 4))
+    for z in range(4):
+        store.write_slice(np.ones((3, 4, 4), dtype=np.float32), z)
+
+    downsample_vector_volume(store.path, 2, tmp_path / "out", voxel_size_um=8.0)
+
+    ome = zarr.open_group(store=str(store.path), mode="r").attrs["ome"]
+    datasets = ome["multiscales"][0]["datasets"]
+    assert [d["path"] for d in datasets] == ["vectors", "bin2/vectors"]
+    scale, translation = datasets[1]["coordinateTransformations"]
+    assert scale["scale"] == [1.0, 16.0, 16.0, 16.0]
+    assert translation["translation"] == [0.0, 4.0, 4.0, 4.0]

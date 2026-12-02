@@ -1,26 +1,36 @@
 import math
-import os
+import multiprocessing
 from multiprocessing.pool import ThreadPool
 from pathlib import Path
 
 import numpy as np
+import zarr
 from alive_progress import alive_bar
 from skimage.measure import block_reduce
 
 from cardiotensor.utils.DataReader import DataReader
-from cardiotensor.utils.image_io import read_image_file, write_image
+from cardiotensor.utils.image_io import (
+    ZarrVectorFieldStore,
+    initialize_zarr_vector_store,
+    read_image_file,
+    vector_field_path,
+    write_image,
+    write_ome_multiscales,
+)
 from cardiotensor.utils.utils import convert_to_8bit, get_available_cpu_count
 
 
-def _downsample_vector_axes(vector_block: np.ndarray, bin_factor: int) -> np.ndarray:
-    """Downsample unoriented vectors without cancelling equivalent v/-v axes."""
-    if vector_block.ndim != 4 or vector_block.shape[0] != 3:
-        raise ValueError("vector_block must have shape (3, Z, Y, X)")
-    if bin_factor <= 0:
-        raise ValueError("bin_factor must be > 0")
+def _binned_orientation_tensors(vectors: np.ndarray, bin_factor: int) -> np.ndarray:
+    """Sum v @ v.T over each (Z, bin, bin) block of a (3, Z, Y, X) array.
 
-    vectors = np.asarray(vector_block, dtype=np.float32)
-    vectors = np.nan_to_num(vectors, copy=False)
+    Returns an array of shape (out_y, out_x, 3, 3). The sums are additive, so
+    tensors from consecutive Z slices can simply be added together.
+    """
+    vectors = np.asarray(vectors, dtype=np.float32)
+    # Copying a full slice is costly, so only replace NaNs when there are some.
+    if np.isnan(vectors).any():
+        vectors = np.nan_to_num(vectors)
+
     _, depth, height, width = vectors.shape
     out_h = math.ceil(height / bin_factor)
     out_w = math.ceil(width / bin_factor)
@@ -29,81 +39,47 @@ def _downsample_vector_axes(vector_block: np.ndarray, bin_factor: int) -> np.nda
     if pad_h or pad_w:
         vectors = np.pad(vectors, ((0, 0), (0, 0), (0, pad_h), (0, pad_w)))
 
-    # Each output pixel is represented by a 3x3 orientation tensor:
-    # sum(v @ v.T). Its principal eigenvector is invariant to vector sign.
-    samples = vectors.reshape(3, depth, out_h, bin_factor, out_w, bin_factor).transpose(
-        2, 4, 1, 3, 5, 0
-    )
-    samples = samples.reshape(out_h, out_w, -1, 3)
-    valid = np.any(samples, axis=(2, 3))
-    axes = np.zeros((out_h, out_w, 3), dtype=np.float32)
-    if not np.any(valid):
-        return np.moveaxis(axes, -1, 0)
+    # Axes: component, z, block row, row in block, block column, column in block.
+    blocks = vectors.reshape(3, depth, out_h, bin_factor, out_w, bin_factor)
+    tensors = np.empty((out_h, out_w, 3, 3), dtype=np.float32)
+    for i in range(3):
+        for j in range(i, 3):
+            # Multiply and sum in one pass, without a temporary product array.
+            block_sum = np.einsum("zaibj,zaibj->ab", blocks[i], blocks[j])
+            tensors[..., i, j] = tensors[..., j, i] = block_sum
+    return tensors
 
-    all_valid = np.all(valid)
-    active_samples = samples if all_valid else samples[valid]
-    tensors = np.einsum(
-        "...ni,...nj->...ij", active_samples, active_samples, optimize=True
-    )
+
+def _principal_axes(tensors: np.ndarray) -> np.ndarray:
+    """Principal eigenvector of each tensor, as a (3, out_y, out_x) array.
+
+    Using the tensor makes the result invariant to the sign of input vectors,
+    so equivalent v / -v axes do not cancel out.
+    """
     eigenvalues, eigenvectors = np.linalg.eigh(tensors)
-    active_axes = eigenvectors[..., -1].astype(np.float32, copy=False)
+    axes = eigenvectors[..., -1].astype(np.float32)
 
-    # Choose a deterministic polarity for storage. The physical orientation
-    # remains an axis, so this does not change the result.
+    # Choose a deterministic polarity for storage: z > 0, then y > 0, then x > 0.
     eps = np.finfo(np.float32).eps
-    z_zero = np.abs(active_axes[..., 2]) <= eps
-    y_zero = np.abs(active_axes[..., 1]) <= eps
-    flip = active_axes[..., 2] < -eps
-    flip |= z_zero & (active_axes[..., 1] < -eps)
-    flip |= z_zero & y_zero & (active_axes[..., 0] < 0)
-    active_axes[flip] *= -1
-    active_axes[eigenvalues[..., -1] <= eps] = 0
-    if all_valid:
-        axes = active_axes
-    else:
-        axes[valid] = active_axes
+    z_zero = np.abs(axes[..., 2]) <= eps
+    y_zero = np.abs(axes[..., 1]) <= eps
+    flip = axes[..., 2] < -eps
+    flip |= z_zero & (axes[..., 1] < -eps)
+    flip |= z_zero & y_zero & (axes[..., 0] < 0)
+    axes[flip] *= -1
 
+    # Empty blocks have a zero tensor and no orientation.
+    axes[eigenvalues[..., -1] <= eps] = 0
     return np.moveaxis(axes, -1, 0)
 
 
-def process_vector_block(
-    block: list[Path],
-    bin_factor: int,
-    h: int,
-    w: int,
-    output_dir: Path,
-    idx: int,
-) -> None:
-    """
-    Processes a single block of numpy files and saves the downsampled output.
-
-    Args:
-        block (List[Path]): List of file paths to the numpy files in the block.
-        bin_factor (int): Binning factor for downsampling.
-        h (int): Height of the data block.
-        w (int): Width of the data block.
-        output_dir (Path): Path to the output directory.
-        idx (int): Index of the current block.
-    """
-
-    try:
-        output_file = output_dir / "eigen_vec" / f"eigen_vec_{idx:06d}.npy"
-        output_file.parent.mkdir(parents=True, exist_ok=True)
-
-        if output_file.exists():
-            return
-
-        array = np.empty((3, len(block), h, w), dtype=np.float32)
-        for i, p in enumerate(block):
-            array[:, i, :, :] = np.load(p)
-
-        bin_array = _downsample_vector_axes(array, bin_factor)
-        np.save(output_file, bin_array)
-
-    except Exception as e:
-        print(f"Error processing block {idx}: {e}")
-        # print(f"Failed to process files: {[str(p) for p in block]}")
-        raise
+def _downsample_vector_axes(vector_block: np.ndarray, bin_factor: int) -> np.ndarray:
+    """Downsample unoriented vectors (3, Z, Y, X) to one axis per XY block."""
+    if vector_block.ndim != 4 or vector_block.shape[0] != 3:
+        raise ValueError("vector_block must have shape (3, Z, Y, X)")
+    if bin_factor <= 0:
+        raise ValueError("bin_factor must be > 0")
+    return _principal_axes(_binned_orientation_tensors(vector_block, bin_factor))
 
 
 def _process_vector_range(
@@ -111,17 +87,14 @@ def _process_vector_range(
     start_index: int,
     end_index: int,
     bin_factor: int,
-    output_dir: Path,
+    output_store: ZarrVectorFieldStore,
     output_index: int,
     mask_reader: DataReader | None = None,
     mask_y_indices: np.ndarray | None = None,
     mask_x_indices: np.ndarray | None = None,
-    overwrite: bool = False,
 ) -> None:
-    """Load and downsample one Z range from any DataReader vector backend."""
-    output_file = output_dir / f"eigen_vec_{output_index:06d}.npy"
-    if output_file.exists() and not overwrite:
-        return
+    """Bin one Z range of vectors and write it as one slice of output_store."""
+    output_shape = (3, *output_store.vectors.shape[2:])
 
     mask = None
     if mask_reader is not None:
@@ -152,20 +125,80 @@ def _process_vector_range(
                 f"shape {expected_shape}"
             )
         if not np.any(mask):
-            output_shape = (
-                3,
-                math.ceil(vector_reader.shape[2] / bin_factor),
-                math.ceil(vector_reader.shape[3] / bin_factor),
+            output_store.write_slice(
+                np.zeros(output_shape, dtype=np.float32), output_index
             )
-            np.save(output_file, np.zeros(output_shape, dtype=np.float32))
             return
 
-    vector_block = vector_reader.load_volume(
-        start_index, end_index, show_progress=False
+    # Read one slice at a time and add up its tensors. A whole Z block of a
+    # large volume can need tens of GB, and several blocks run in parallel.
+    tensors = 0
+    for offset, z in enumerate(range(start_index, end_index)):
+        if mask is not None and not np.any(mask[offset]):
+            continue
+        vector_slice = vector_reader.load_volume(z, z + 1, show_progress=False)
+        if mask is not None:
+            vector_slice[:, mask[offset : offset + 1] <= 0] = 0
+        tensors = tensors + _binned_orientation_tensors(vector_slice, bin_factor)
+    output_store.write_slice(_principal_axes(tensors), output_index)
+
+
+def _open_mask(mask_path: Path | None, vector_shape: tuple[int, ...]):
+    """Open a mask and map each vector row / column to its mask index."""
+    if mask_path is None:
+        return None, None, None
+    mask_reader = DataReader(mask_path)
+    if len(mask_reader.shape) != 3:
+        raise ValueError(f"Expected a 3D mask, got shape {mask_reader.shape}")
+    _, vector_height, vector_width = vector_shape[1:]
+    _, mask_height, mask_width = mask_reader.shape
+    mask_y_indices = (
+        np.arange(vector_height, dtype=np.int64) * mask_height // vector_height
     )
-    if mask is not None:
-        vector_block[:, mask <= 0] = 0
-    np.save(output_file, _downsample_vector_axes(vector_block, bin_factor))
+    mask_x_indices = (
+        np.arange(vector_width, dtype=np.int64) * mask_width // vector_width
+    )
+    return mask_reader, mask_y_indices, mask_x_indices
+
+
+# Readers and output store of one binning worker process.
+_binning_worker: dict = {}
+
+
+def _init_binning_worker(
+    vector_path: Path, mask_path: Path | None, store_path: Path, bin_factor: int
+) -> None:
+    """Open the inputs and the output store once per worker process."""
+    reader = DataReader(vector_path)
+    group = zarr.open_group(store=str(store_path), mode="r+")
+    mask_reader, mask_y_indices, mask_x_indices = _open_mask(mask_path, reader.shape)
+    _binning_worker.update(
+        reader=reader,
+        store=ZarrVectorFieldStore(store_path, group["vectors"], group["completed"]),
+        mask_reader=mask_reader,
+        mask_y_indices=mask_y_indices,
+        mask_x_indices=mask_x_indices,
+        bin_factor=bin_factor,
+    )
+
+
+def _bin_one_slice(index: int) -> None:
+    """Bin the Z block that becomes output slice `index`."""
+    worker = _binning_worker
+    bin_factor = worker["bin_factor"]
+    start = index * bin_factor
+    end = min(start + bin_factor, worker["reader"].shape[1])
+    _process_vector_range(
+        worker["reader"],
+        start,
+        end,
+        bin_factor,
+        worker["store"],
+        index,
+        worker["mask_reader"],
+        worker["mask_y_indices"],
+        worker["mask_x_indices"],
+    )
 
 
 def downsample_vector_volume(
@@ -173,20 +206,28 @@ def downsample_vector_volume(
     bin_factor: int,
     output_dir: Path,
     mask_path: str | Path | None = None,
+    voxel_size_um: float | None = None,
 ) -> Path:
     """
-    Downsamples a vector volume using a thread pool.
+    Bin a vector field and store it as a Zarr vector store.
+
+    A Zarr input gets its binned copy inside the same store, at
+    eigen_vec.ome.zarr/bin{N}. A folder of .npy slices gets
+    output_dir/bin{N}/eigen_vec.ome.zarr.
+
+    The store records which slices are done, so an interrupted run resumes
+    where it stopped. Changing the mask recomputes every slice.
 
     Args:
-        input_npy (Path): Path to the directory containing numpy files.
+        input_npy (Path): Vector field (eigen_vec.ome.zarr or .npy slice folder).
         bin_factor (int): Binning factor for downsampling.
         output_dir (Path): Path to the output directory.
         mask_path: Optional mask applied before vector downsampling.
-    """
-    bin_dir = output_dir / f"bin{bin_factor}"
-    eig_out_dir = bin_dir / "eigen_vec"
-    os.makedirs(eig_out_dir, exist_ok=True)
+        voxel_size_um: Input voxel size, for OME-Zarr scales in micrometers.
 
+    Returns:
+        Path to the binned Zarr vector store.
+    """
     input_npy = Path(input_npy)
     mask_path = None if mask_path is None else Path(mask_path)
     reader = DataReader(input_npy)
@@ -194,81 +235,62 @@ def downsample_vector_volume(
         raise ValueError(
             f"Expected vector field shape (3, Z, Y, X), got {reader.shape}"
         )
-    total_slices = reader.shape[1]
-    mask_reader = None
-    mask_y_indices = None
-    mask_x_indices = None
-    if mask_path is not None:
-        mask_reader = DataReader(mask_path)
-        if len(mask_reader.shape) != 3:
-            raise ValueError(f"Expected a 3D mask, got shape {mask_reader.shape}")
-        _, vector_height, vector_width = reader.shape[1:]
-        _, mask_height, mask_width = mask_reader.shape
-        mask_y_indices = (
-            np.arange(vector_height, dtype=np.int64) * mask_height // vector_height
-        )
-        mask_x_indices = (
-            np.arange(vector_width, dtype=np.int64) * mask_width // vector_width
-        )
+    mask_reader, _, _ = _open_mask(mask_path, reader.shape)
+    if mask_reader is not None:
         print(
             f"Applying mask shape {mask_reader.shape} to vector field "
             f"shape {reader.shape[1:]} before binning"
         )
-    blocks = [
-        (start, min(start + bin_factor, total_slices))
-        for start in range(0, total_slices, bin_factor)
-    ]
-    total_blocks = len(blocks)
 
-    # Do not reuse vectors produced with a different mask. A missing marker also
-    # invalidates caches created by older Cardiotensor versions.
-    mask_source = (
-        "mask-index-v3:none"
-        if mask_path is None
-        else f"mask-index-v3:{mask_path.resolve()}"
-    )
-    cache_marker = eig_out_dir / ".mask_source"
-    cache_matches = (
-        cache_marker.exists() and cache_marker.read_text().strip() == mask_source
-    )
-    all_exist = cache_matches
-    for idx in range(total_blocks):
-        expected_file = eig_out_dir / f"eigen_vec_{idx:06d}.npy"
-        if not expected_file.exists():
-            all_exist = False
-            break
-    if all_exist:
-        print("✅ Downsampled images for eigen_vec already exist. Skipping.")
-        return eig_out_dir
+    # Keep the binned copy inside the source Zarr store (eigen_vec.ome.zarr/bin8).
+    # A folder of .npy slices has no store, so its copy goes to output_dir.
+    binned_shape = tuple(math.ceil(size / bin_factor) for size in reader.shape[1:])
+    if reader.volume_info["type"] == "zarr":
+        binned_path = input_npy / f"bin{bin_factor}"
+    else:
+        binned_path = vector_field_path(output_dir / f"bin{bin_factor}", "zarr")
+    store = initialize_zarr_vector_store(binned_path, binned_shape)
 
-    tasks = [
-        (
-            reader,
-            start,
-            end,
-            bin_factor,
-            eig_out_dir,
-            idx,
-            mask_reader,
-            mask_y_indices,
-            mask_x_indices,
-            not cache_matches,
+    # Do not reuse slices produced with a different mask.
+    mask_source = "none" if mask_path is None else str(mask_path.resolve())
+    attrs = zarr.open_group(store=str(store.path), mode="a").attrs
+    if attrs.get("mask_source") != mask_source:
+        store.completed[:] = False
+        attrs["mask_source"] = mask_source
+
+    completed = np.asarray(store.completed[:], dtype=bool)
+    todo = [index for index in range(binned_shape[0]) if not completed[index]]
+    if not todo:
+        print(f"✅ Binned vectors already exist in {store.path}. Skipping.")
+        if reader.volume_info["type"] == "zarr":
+            write_ome_multiscales(input_npy, voxel_size_um)
+        return store.path
+
+    already_done = binned_shape[0] - len(todo)
+    if already_done:
+        print(
+            f"Resuming: {already_done}/{binned_shape[0]} binned slices already "
+            f"done in {store.path}"
         )
-        for idx, (start, end) in enumerate(blocks)
-    ]
 
-    with ThreadPool(processes=min(get_available_cpu_count(), 32)) as pool:
-        with alive_bar(len(tasks), title="Downsampling vector volumes") as bar:
-            results = [
-                pool.apply_async(
-                    _process_vector_range, args=task, callback=lambda _: bar()
-                )
-                for task in tasks
-            ]
-            for result in results:
-                result.get()
-    cache_marker.write_text(mask_source + "\n")
-    return eig_out_dir
+    # Use processes, not threads: zarr runs all reads of one process through a
+    # single event-loop thread, which caps a thread pool at a few cores.
+    # "spawn" avoids forking a process whose zarr thread is already running.
+    workers = min(get_available_cpu_count(), 32, len(todo))
+    context = multiprocessing.get_context("spawn")
+    init_args = (input_npy, mask_path, store.path, bin_factor)
+    with context.Pool(workers, _init_binning_worker, init_args) as pool:
+        with alive_bar(binned_shape[0], title="Downsampling vector volumes") as bar:
+            # Count finished slices as skipped so the speed and ETA stay right.
+            if already_done:
+                bar(already_done, skipped=True)
+            for _ in pool.imap_unordered(_bin_one_slice, todo):
+                bar()
+
+    # List the finished level in the source store's OME-Zarr metadata.
+    if reader.volume_info["type"] == "zarr":
+        write_ome_multiscales(input_npy, voxel_size_um)
+    return store.path
 
 
 def process_image_block(

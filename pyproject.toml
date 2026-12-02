@@ -22,7 +22,7 @@ classifiers = [
 dependencies = [
     "PyQt5",
     "PySide6",
-    "alive_progress",
+    "alive_progress>=3.0",
     "dipy",
     "fury>=2.0.0,<3",
     "glymur",

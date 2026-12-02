@@ -128,7 +128,8 @@ OUTPUT_TYPE = 8bit
 
 ### `[DATASET]`
 - **`IMAGES_PATH`**: Path to the input dataset containing 3D images.
-- **`VOXEL_SIZE`**: Voxel size of the dataset in micrometers.
+- **`VOXEL_SIZE`**: Voxel size of the dataset in micrometers. Optional; when set,
+  binned vector levels in `eigen_vec.ome.zarr` get OME-Zarr scales in micrometers.
 - **`MASK_PATH`**: Path to the binary segmentation mask. Leave blank if no mask is available.
 
 !!! note
@@ -161,9 +162,10 @@ OUTPUT_TYPE = 8bit
 - **`WRITE_VECTORS`**: Save the orientation vector field.
 - **`VECTOR_FORMAT`**: Vector storage backend:
     - `npy`: one `float32` file per Z slice in `eigen_vec/`.
-    - `zarr` (default): compressed, chunked and sharded storage in `eigen_vec.zarr/`.
+    - `zarr` (default): compressed, chunked and sharded OME-Zarr storage in `eigen_vec.ome.zarr/`.
       This is recommended for very large volumes and supports safe slice-level
-      restart tracking.
+      restart tracking. Stores named `eigen_vec.zarr` from older versions are
+      still read and resumed.
 
 !!! warning
 
