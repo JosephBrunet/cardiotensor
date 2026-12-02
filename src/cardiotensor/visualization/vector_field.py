@@ -180,11 +180,14 @@ def visualize_vector_field(
     if opacity_mask_path:
         print(f"🩹 Loading opacity mask from {opacity_mask_path} ...")
         opacity_reader = DataReader(opacity_mask_path)
-        opacity_mask_volume = opacity_reader.load_volume(
-            start_index=start_binned,
-            end_index=end_binned,
-            unbinned_shape=vec_reader.shape[1:],
-        ) > 0
+        opacity_mask_volume = (
+            opacity_reader.load_volume(
+                start_index=start_binned,
+                end_index=end_binned,
+                unbinned_shape=vec_reader.shape[1:],
+            )
+            > 0
+        )
 
     # Optional color volume
     color_volume = None

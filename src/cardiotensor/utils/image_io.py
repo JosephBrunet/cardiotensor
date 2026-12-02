@@ -28,10 +28,17 @@ def normalize_vector_format(vector_format: str) -> str:
 
 
 def vector_field_path(output_dir: str | Path, vector_format: str) -> Path:
-    """Return the vector-field path for one configured storage format."""
+    """Return the vector-field path for one configured storage format.
+
+    Zarr stores are named eigen_vec.ome.zarr. A store written by an older
+    version, eigen_vec.zarr, is used instead when it already exists.
+    """
     vector_format = normalize_vector_format(vector_format)
-    name = "eigen_vec" if vector_format == "npy" else "eigen_vec.zarr"
-    return Path(output_dir) / name
+    output_dir = Path(output_dir)
+    if vector_format == "npy":
+        return output_dir / "eigen_vec"
+    legacy_store = output_dir / "eigen_vec.zarr"
+    return legacy_store if legacy_store.exists() else output_dir / "eigen_vec.ome.zarr"
 
 
 def _zarr_vector_layout(height: int, width: int) -> tuple[tuple[int, ...], ...]:
@@ -191,12 +198,31 @@ def initialize_zarr_vector_field(
     volume_shape: tuple[int, int, int],
 ) -> ZarrVectorFieldStore:
     """Create or validate the sharded Zarr vector field for a full volume."""
+    return initialize_zarr_vector_store(
+        vector_field_path(output_dir, "zarr"), volume_shape
+    )
+
+
+def initialize_zarr_vector_store(
+    store_path: str | Path,
+    volume_shape: tuple[int, int, int],
+) -> ZarrVectorFieldStore:
+    """Create or validate a Zarr vector store at store_path.
+
+    store_path can also be a sub-group of another store, such as
+    eigen_vec.ome.zarr/bin8 for a binned copy of the vector field.
+    """
     z_count, height, width = (int(size) for size in volume_shape)
     if min(z_count, height, width) <= 0:
         raise ValueError(f"Invalid vector volume shape: {volume_shape}")
 
-    store_path = vector_field_path(output_dir, "zarr")
-    lock_path = Path(output_dir) / ".eigen_vec.zarr.lock"
+    store_path = Path(store_path)
+    # Keep the lock file outside any Zarr store: zarr warns about unknown files.
+    lock_dir = store_path.parent
+    while (lock_dir / "zarr.json").exists():
+        lock_dir = lock_dir.parent
+    lock_name = store_path.relative_to(lock_dir).as_posix().replace("/", "_")
+    lock_path = lock_dir / f".{lock_name}.lock"
     vector_shape = (3, z_count, height, width)
     chunks, shards = _zarr_vector_layout(height, width)
 
@@ -253,6 +279,64 @@ def initialize_zarr_vector_field(
         _validate_zarr_vector_group(group, volume_shape)
 
     return ZarrVectorFieldStore(store_path, vectors, completed)
+
+
+def write_ome_multiscales(
+    store_path: str | Path, voxel_size_um: float | None = None
+) -> None:
+    """Describe the vector field and its finished bin levels as OME-Zarr 0.5.
+
+    Level 0 is ``vectors``; each fully written ``bin{N}/vectors`` is added as
+    a lower resolution. Scales are in micrometers when voxel_size_um is given,
+    otherwise in level-0 voxels.
+    """
+    group = zarr.open_group(store=str(store_path), mode="a")
+
+    bin_factors = []
+    for name in group.group_keys():
+        if name.startswith("bin") and name[3:].isdigit():
+            completed = np.asarray(group[name]["completed"][:], dtype=bool)
+            if completed.all():
+                bin_factors.append(int(name[3:]))
+
+    spacing = float(voxel_size_um) if voxel_size_um else 1.0
+
+    def dataset(path: str, factor: int) -> dict:
+        # A binned voxel is centred on the block of `factor` level-0 voxels.
+        offset = (factor - 1) / 2 * spacing
+        return {
+            "path": path,
+            "coordinateTransformations": [
+                {"type": "scale", "scale": [1.0] + [factor * spacing] * 3},
+                {"type": "translation", "translation": [0.0] + [offset] * 3},
+            ],
+        }
+
+    space_axes = [{"name": name, "type": "space"} for name in ("z", "y", "x")]
+    if voxel_size_um:
+        for axis in space_axes:
+            axis["unit"] = "micrometer"
+
+    datasets = [dataset("vectors", 1)]
+    datasets += [dataset(f"bin{f}/vectors", f) for f in sorted(bin_factors)]
+    group.attrs["ome"] = {
+        "version": "0.5",
+        "multiscales": [
+            {
+                "name": "eigen_vec",
+                "axes": [{"name": "component", "type": "channel"}, *space_axes],
+                "datasets": datasets,
+                "type": "orientation tensor",
+                "metadata": {
+                    "description": (
+                        "Principal eigenvector of the summed orientation "
+                        "tensor (v v^T) in each block, so v and -v do not cancel."
+                    ),
+                    "method": "cardiotensor.utils.downsampling",
+                },
+            }
+        ],
+    }
 
 
 def open_zarr_vector_field(

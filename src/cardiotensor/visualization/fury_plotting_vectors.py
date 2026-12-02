@@ -200,7 +200,11 @@ def plot_vector_field_fury(
     if save_path:
         print(f"Saving FURY vector plot to: {save_path}")
         showm = window.ShowManager(
-            scene=scene, camera=camera, size=(800, 800), window_type="offscreen"
+            scene=scene,
+            camera=camera,
+            camera_light=False,
+            size=(800, 800),
+            window_type="offscreen",
         )
         try:
             capture(showm, save_path)
@@ -208,7 +212,13 @@ def plot_vector_field_fury(
             showm.close()
     else:
         print("Displaying interactive scene...")
-        showm = window.ShowManager(scene=scene, camera=camera, size=(800, 800))
+        showm = window.ShowManager(
+            scene=scene,
+            camera=camera,
+            camera_light=False,
+            size=(800, 800),
+            window_type="qt",
+        )
 
         def on_keypress(event):
             nonlocal current_size, current_radius

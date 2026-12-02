@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import random
 import tempfile
 from pathlib import Path
@@ -16,7 +17,10 @@ from cardiotensor.visualization.fury_support import (
     ScalarColors,
     camera_for_scene,
     capture,
+    colored_streamtubes,
+    ink_color,
     materials,
+    nice_length,
     scalar_bar,
 )
 
@@ -48,8 +52,24 @@ def parse_background_color(color) -> tuple[float, float, float]:
         raise TypeError("background_color must be str or 3-tuple")
 
 
+# With automatic downsampling, at most this many points are drawn. Tracing
+# writes ~2 points per voxel, far more than the screen needs.
+MAX_RENDER_POINTS = 2_000_000
+
+
+def _keep(indices, *lists):
+    """The items at `indices` of each list."""
+    return [[items[i] for i in indices] for items in lists]
+
+
 def downsample_streamline(streamline: np.ndarray, factor: int = 2) -> np.ndarray:
-    return streamline if len(streamline) < 3 or factor <= 1 else streamline[::factor]
+    """Sample points (or their scalars) while retaining both endpoints."""
+    if len(streamline) < 3 or factor <= 1:
+        return streamline
+    sampled = streamline[::factor]
+    if (len(streamline) - 1) % factor:
+        sampled = np.concatenate((sampled, streamline[-1:]), axis=0)
+    return sampled
 
 
 def _write_frame_sequence_to_video(
@@ -214,7 +234,6 @@ class StreamlineViewer:
         self.restore_session = restore_session
         self.session_settings = dict(session_settings or {})
         self.quality = quality
-        self.linewidth = max(0.001, float(line_width))
         self.spline_subdiv = max(1, int(spline_subdiv))
         self.actor_spline_subdiv = (
             self.spline_subdiv if self.spline_subdiv > 1 else None
@@ -222,13 +241,14 @@ class StreamlineViewer:
         self.tube_sides = max(3, int(tube_sides))
         self.highlight_flags = highlight_flags
         self.other_opacity = float(other_opacity)
+        # diffuse multiplies the streamline colours, so 1.0 keeps them true.
         self.material = dict(
-            ambient=0.45, diffuse=0.70, specular=0.12, opacity=float(opacity)
+            ambient=0.30, diffuse=1.0, specular=0.25, opacity=float(opacity)
         )
         if quality == "publication":
-            self.material.update(ambient=0.30, diffuse=0.80, specular=0.25)
+            self.material.update(ambient=0.25, specular=0.35)
         self.current_bg = parse_background_color(background_color)
-        self.scene = window.Scene(background=(*self.current_bg, 1))
+        self.scene = window.Scene(background=(*self.current_bg, 1), lights=[])
         self.showm = None
         self._closing = False
         self.controls_panel = None
@@ -237,6 +257,10 @@ class StreamlineViewer:
         mins, maxs = _compute_streamline_bounds(streamlines_xyz)
         self.center = (mins + maxs) / 2
         self.extent = np.maximum(maxs - mins, 1e-3)
+        if line_width is None:
+            # Tube radius is in data units, so scale it to the data.
+            line_width = 0.004 * self.extent.max() if mode == "tube" else 4.0
+        self.linewidth = max(self._min_linewidth(), float(line_width))
         self.bounds = np.column_stack((mins, maxs)).ravel().tolist()
         self.flat_vals = (
             np.concatenate(color_values) if flat_values is None else flat_values
@@ -255,23 +279,68 @@ class StreamlineViewer:
         self.plane_widget = self.box_widget = None
         self._setup_clip_objects()
         self._rebuild_unclipped_actor()
-        self.scalar_bar = scalar_bar(self.lut, self.color_label)
-        self.scene.add(self.scalar_bar)
+        # Label both ends of a round length; auto ticks skip short rulers.
+        bar_length = float(nice_length(self.extent.max() / 4))
         self.scale_bar = gfx.Ruler(
             start_pos=(0, 0, 0),
-            end_pos=(float(self.extent.max()) / 4, 0, 0),
-            ticks=None,
+            end_pos=(bar_length, 0, 0),
+            ticks=[0, bar_length],
             tick_format="0.3g",
+            tick_side="right",  # labels beside the bar, not over its end
             color="white",
         )
         self.scale_bar.local.position = mins
-        self.scale_bar.color = "black" if sum(self.current_bg) > 1.5 else "white"
         self.scale_bar_on = True
         self.scene.add(self.scale_bar)
-        self.camera = camera_for_scene(self.scene, self.window_size)
+        self.scalar_bar = None
+        self._apply_background()
+        self.camera = camera_for_scene(self.scene, self.window_size, headlight=False)
         self.ambient_light = gfx.AmbientLight(intensity=self.material["ambient"])
         self.scene.add(self.ambient_light)
+        self._add_studio_lights()
         self._set_default_camera()
+
+    # Three-point lighting, placed relative to the camera (right, up, towards
+    # the viewer): a key light from the upper left, a weaker fill light from
+    # the right, and a rim light from behind that outlines the tubes.
+    STUDIO_LIGHTS = {
+        "key": ((-1.0, 1.0, 1.0), 1.6),
+        "fill": ((1.0, -0.3, 0.8), 0.6),
+        "rim": ((0.3, 0.8, -1.0), 0.9),
+    }
+
+    def _add_studio_lights(self):
+        self.light_target = gfx.WorldObject()
+        self.light_target.local.position = self.center
+        self.studio_lights = {}
+        for name, (_offset, intensity) in self.STUDIO_LIGHTS.items():
+            light = gfx.DirectionalLight(intensity=intensity, target=self.light_target)
+            self.studio_lights[name] = light
+            self.scene.add(light)
+        self._place_lights()
+
+    def _place_lights(self):
+        """Keep the lights at the same place relative to the view."""
+        rotation = self.camera.world.rotation
+        for name, (offset, _intensity) in self.STUDIO_LIGHTS.items():
+            direction = la.vec_transform_quat(np.asarray(offset, float), rotation)
+            direction /= np.linalg.norm(direction)
+            self.studio_lights[name].local.position = self.center + direction
+
+    def _apply_background(self):
+        """Set the background and restyle the overlays to stay readable on it."""
+        self.scene.background = (*self.current_bg, 1)
+        self.scale_bar.color = ink_color(self.current_bg)
+        if self.scalar_bar is not None:
+            self.scene.remove(self.scalar_bar)
+        self.scalar_bar = scalar_bar(self.lut, self.color_label, self.current_bg)
+        self.scene.add(self.scalar_bar)
+
+    def _min_linewidth(self):
+        """Smallest thickness: tube radius is in data units, line width in px."""
+        if self.mode == "tube":
+            return 1e-4 * float(self.extent.max())
+        return 0.1
 
     def _prepare_geometry(self):
         """Resample geometry and scalar values together before RGB mapping."""
@@ -293,7 +362,10 @@ class StreamlineViewer:
                 distances, points, scalars = distances[keep], line[keep], values[keep]
                 if len(points) < 2:
                     continue
-                samples = np.linspace(0, distances[-1], self.spline_subdiv + 1)
+                # Smooth between the kept points: spline_subdiv pieces per
+                # segment, so long streamlines keep their shape.
+                n_samples = (len(points) - 1) * self.spline_subdiv + 1
+                samples = np.linspace(0, distances[-1], n_samples)
                 line = CubicSpline(distances, points, bc_type="natural")(
                     samples
                 ).astype(np.float32)
@@ -308,12 +380,8 @@ class StreamlineViewer:
         lines = [self.render_lines[i] for i in indices]
         colors = [self.render_colors[i] for i in indices]
         if self.mode == "tube" and not fast:
-            obj = actor.streamtube(
-                lines,
-                colors=colors,
-                radius=self.linewidth,
-                segments=self.tube_sides,
-                backend="gpu",
+            obj = colored_streamtubes(
+                lines, colors, radius=self.linewidth, segments=self.tube_sides
             )
         else:
             obj = actor.line(lines, colors=np.concatenate(colors))
@@ -348,7 +416,7 @@ class StreamlineViewer:
             for mat in materials(obj):
                 mat.opacity = opacity
                 if isinstance(mat, gfx.MeshPhongMaterial):
-                    mat.shininess = 20 if self.quality == "publication" else 10
+                    mat.shininess = 40 if self.quality == "publication" else 25
                     mat.specular = (self.material["specular"],) * 3
                     mat.color = (self.material["diffuse"],) * 3
         if hasattr(self, "ambient_light"):
@@ -404,10 +472,9 @@ class StreamlineViewer:
             (self.plane_object, "plane_widget"),
             (self.box_object, "box_widget"),
         ):
+            # Gizmos join the scene only while shown (see _set_gizmo_visible).
             widget = gfx.TransformGizmo(obj)
             widget.add_default_event_handlers(self.showm.renderer, self.camera)
-            widget.visible = False
-            self.scene.add(widget)
             setattr(self, name, widget)
         self.showm.renderer.add_event_handler(self._sync_widgets, "before_render")
         self.showm.renderer.add_event_handler(self._lod_on, "pointer_down")
@@ -428,6 +495,7 @@ class StreamlineViewer:
         self._render_now()
 
     def _sync_widgets(self, event=None):
+        self._place_lights()
         self._apply_clipping_planes()
         if self.scale_bar_on:
             self.scale_bar.update(self.camera, self.showm.size)
@@ -462,7 +530,13 @@ class StreamlineViewer:
     def _set_gizmo_visible(self, name, visible):
         widget = getattr(self, name + "_widget")
         if widget is not None:
-            widget.visible = visible
+            # Hidden objects still count in the scene bounds, and a gizmo is
+            # ~1 world unit wide whatever the data size. FURY frames the view
+            # on those bounds, so keep hidden gizmos out of the scene.
+            if visible:
+                self.scene.add(widget)
+            elif widget.parent is not None:
+                self.scene.remove(widget)
         getattr(self, name + "_object").visible = visible
         self._render_now()
 
@@ -487,13 +561,15 @@ class StreamlineViewer:
             "isometric": (1, -1, 1),
         }
         direction = np.array(directions[preset], dtype=float)
-        direction /= np.linalg.norm(direction)
-        self.camera.local.position = self.center + direction * 1.8 * np.linalg.norm(
-            self.extent
+        # The mouse rotates around a point whose distance pygfx derives from the
+        # camera zoom, so set position and zoom together with show_object. This
+        # puts the rotation centre on the centre of the streamlines.
+        radius = 0.5 * float(np.linalg.norm(self.extent))
+        self.camera.show_object(
+            (*self.center, radius),
+            view_dir=-direction,
+            up=(0, 1, 0) if preset == "top" else (0, 0, 1),
         )
-        self.camera.world.reference_up = (0, 1, 0) if preset == "top" else (0, 0, 1)
-        self.camera.look_at(self.center)
-        self.camera.width = self.camera.height = float(self.extent.max()) * 1.2
         self._render_now()
 
     def _toggle_projection(self):
@@ -618,8 +694,7 @@ class StreamlineViewer:
             self._apply_material()
             self._apply_clipping_planes()
             self.current_bg = tuple(view.get("background_color", self.current_bg))
-            self.scene.background = (*self.current_bg, 1)
-            self.scale_bar.color = "black" if sum(self.current_bg) > 1.5 else "white"
+            self._apply_background()
             self.scale_bar_on = bool(view.get("scale_bar_visible", True))
             self.scale_bar.visible = self.scale_bar_on
             self.controls_visible = bool(view.get("controls_visible", False))
@@ -682,14 +757,14 @@ class StreamlineViewer:
         elif key == "5":
             self._toggle_projection()
         elif key in {"+", "=", "-", "_"}:
-            self.linewidth = max(
-                0.001, self.linewidth * (1.25 if key in {"+", "="} else 0.8)
-            )
+            factor = 1.25 if key in {"+", "="} else 0.8
+            self.linewidth = max(self._min_linewidth(), self.linewidth * factor)
+            unit = "tube radius" if self.mode == "tube" else "line width (px)"
+            print(f"{unit}: {self.linewidth:.3g}")
             self._rebuild_unclipped_actor()
         elif key == "b":
             self.current_bg = (0, 0, 0) if self.current_bg == (1, 1, 1) else (1, 1, 1)
-            self.scene.background = (*self.current_bg, 1)
-            self.scale_bar.color = "black" if sum(self.current_bg) > 1.5 else "white"
+            self._apply_background()
         elif key == "s":
             self.scale_bar_on = not self.scale_bar_on
             self.scale_bar.visible = self.scale_bar_on
@@ -751,8 +826,10 @@ class StreamlineViewer:
         self.showm = window.ShowManager(
             scene=self.scene,
             camera=self.camera,
+            camera_light=False,  # camera_for_scene already attaches the light.
             size=self.window_size,
-            window_type="default" if interactive else "offscreen",
+            # Qt presents a bitmap, avoiding Vulkan surface/display mismatches on remote X.
+            window_type="qt" if interactive else "offscreen",
         )
         self._set_default_camera()
         if interactive:
@@ -765,7 +842,9 @@ class StreamlineViewer:
         self._sync_widgets()
         try:
             if screenshot_path:
-                self._save_screenshot(screenshot_path)
+                # Publication screenshots are rendered at twice the window size.
+                scale = 2 if self.quality == "publication" else 1
+                self._save_screenshot(screenshot_path, scale)
             if video_path:
                 self._record_orbit(video_path, video_frames, video_fps)
             if interactive:
@@ -784,14 +863,14 @@ def show_streamlines(
     streamlines_xyz: list[np.ndarray],
     color_values: list[np.ndarray],
     mode: str = "tube",
-    line_width: float = 4,
+    line_width: float | None = None,
     interactive: bool = True,
     screenshot_path: str | None = None,
     video_path: str | None = None,
     video_fps: int = 30,
     video_frames: int = 120,
     window_size: tuple[int, int] = (800, 800),
-    downsample_factor: int = 2,
+    downsample_factor: int | None = None,
     max_streamlines: int | None = None,
     filter_min_len: int | None = None,
     subsample_factor: int = 1,
@@ -848,39 +927,67 @@ def show_streamlines(
     else:
         print("No cropping applied.")
 
-    print(f"Downsampling points by factor {downsample_factor}")
+    # Select streamlines first, then downsample their points, so the automatic
+    # factor matches what is actually drawn.
     if filter_min_len is not None:
         print(f"Filtering out streamlines shorter than {filter_min_len} points")
-
-    ds_streamlines, ds_colors, ds_flags = [], [], []
-    for sl, cl, flag in zip(streamlines_xyz, color_values, highlight_flags):
-        ds_sl = downsample_streamline(sl, downsample_factor)
-        ds_cl = downsample_streamline(cl, downsample_factor)
-        if filter_min_len is None or len(ds_sl) >= filter_min_len:
-            ds_streamlines.append(ds_sl)
-            ds_colors.append(ds_cl)
-            ds_flags.append(flag)
-
-    streamlines_xyz, color_values = ds_streamlines, ds_colors
-    highlight_flags = ds_flags
-    if not streamlines_xyz:
-        raise ValueError("No streamlines left after downsampling or filtering.")
+        keep = [i for i, sl in enumerate(streamlines_xyz) if len(sl) >= filter_min_len]
+        streamlines_xyz, color_values, highlight_flags = _keep(
+            keep, streamlines_xyz, color_values, highlight_flags
+        )
 
     rng = random.Random(random_seed)
     if subsample_factor > 1:
         print(f"Subsampling: keeping 1 in every {subsample_factor} streamlines")
         total = len(streamlines_xyz)
-        keep_idx = sorted(rng.sample(range(total), max(1, total // subsample_factor)))
-        streamlines_xyz = [streamlines_xyz[i] for i in keep_idx]
-        color_values = [color_values[i] for i in keep_idx]
-        highlight_flags = [highlight_flags[i] for i in keep_idx]
+        keep = sorted(rng.sample(range(total), max(1, total // subsample_factor)))
+        streamlines_xyz, color_values, highlight_flags = _keep(
+            keep, streamlines_xyz, color_values, highlight_flags
+        )
 
     if max_streamlines is not None and len(streamlines_xyz) > max_streamlines:
         print(f"Limiting to max {max_streamlines} streamlines")
-        keep_idx = sorted(rng.sample(range(len(streamlines_xyz)), max_streamlines))
-        streamlines_xyz = [streamlines_xyz[i] for i in keep_idx]
-        color_values = [color_values[i] for i in keep_idx]
-        highlight_flags = [highlight_flags[i] for i in keep_idx]
+        keep = sorted(rng.sample(range(len(streamlines_xyz)), max_streamlines))
+        streamlines_xyz, color_values, highlight_flags = _keep(
+            keep, streamlines_xyz, color_values, highlight_flags
+        )
+
+    if downsample_factor is None:
+        # Spline smoothing adds (spline_subdiv - 1) points per segment.
+        total_points = sum(len(sl) for sl in streamlines_xyz)
+        drawn_per_point = max(1, int(spline_subdiv))
+        downsample_factor = max(
+            1, math.ceil(total_points * drawn_per_point / MAX_RENDER_POINTS)
+        )
+        print(
+            f"Downsampling points by factor {downsample_factor} (automatic: "
+            f"{total_points:,} points, at most {MAX_RENDER_POINTS:,} drawn; "
+            "set --downsample to choose)"
+        )
+    else:
+        print(f"Downsampling points by factor {downsample_factor}")
+
+    ds_streamlines, ds_colors, ds_flags = [], [], []
+    degenerate_count = 0
+    for sl, cl, flag in zip(streamlines_xyz, color_values, highlight_flags):
+        if len(sl) != len(cl):
+            raise ValueError("Each streamline needs one scalar per point")
+        ds_sl = downsample_streamline(sl, downsample_factor)
+        ds_cl = downsample_streamline(cl, downsample_factor)
+        if len(ds_sl) < 2 or not np.any(np.diff(ds_sl, axis=0) != 0):
+            degenerate_count += 1
+            continue
+        ds_streamlines.append(ds_sl)
+        ds_colors.append(ds_cl)
+        ds_flags.append(flag)
+
+    if degenerate_count:
+        print(f"Skipped {degenerate_count} streamline fragments without a nonzero edge")
+
+    streamlines_xyz, color_values = ds_streamlines, ds_colors
+    highlight_flags = ds_flags
+    if not streamlines_xyz:
+        raise ValueError("No streamlines left after downsampling or filtering.")
 
     print(f"Final number of streamlines to render: {len(streamlines_xyz)}")
     points_per_streamline = np.array(
@@ -914,7 +1021,7 @@ def show_streamlines(
     else:
         print(
             "Visual smoothing: natural cubic spline with "
-            f"{int(spline_subdiv)} segments per streamline"
+            f"{int(spline_subdiv)} subdivisions per segment"
         )
     print(f"FURY quality preset: {quality}")
 

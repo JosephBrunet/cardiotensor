@@ -289,7 +289,7 @@ def read_conf_file(file_path: str) -> dict[str, Any]:
         # DATASET
         "IMAGES_PATH": images_path,
         "MASK_PATH": mask_path,
-        "VOXEL_SIZE": config.getfloat("DATASET", "VOXEL_SIZE", fallback=1.0),
+        "VOXEL_SIZE": config.getfloat("DATASET", "VOXEL_SIZE", fallback=None),
         # STRUCTURE TENSOR CALCULATION
         "SIGMA": config.getfloat("STRUCTURE TENSOR CALCULATION", "SIGMA", fallback=1.0),
         "RHO": config.getfloat("STRUCTURE TENSOR CALCULATION", "RHO", fallback=3.0),

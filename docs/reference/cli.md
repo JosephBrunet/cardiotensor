@@ -59,8 +59,7 @@ The FURY backend uses FURY 2 (PyGfx/WebGPU). In the streamline viewer:
 Existing VTK-era sessions are read and converted when saved. New sessions use
 format version 2 and are intended for the FURY 2 viewer. Overlays and gizmos have
 changed appearance. FURY smoothing now uses a natural cubic spline; set
-`--spline-subdiv 1` to preserve the original points. The PyVista backend retains
-its VTK smoothing.
+`--spline-subdiv 1` to preserve the original points.
 
 See the [example](../getting-started/examples.md#generating-and-visualizing-streamlines) for usage.
 

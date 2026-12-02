@@ -62,3 +62,21 @@ def test_streamline_minimum_is_at_least_two_points():
     )
 
     assert streamlines == []
+
+
+def test_saved_trk_puts_voxel_centres_on_the_image_grid(tmp_path):
+    import nibabel as nib
+
+    from cardiotensor.tractography.generate_streamlines import (
+        save_trk_dipy_from_vox_zyx_multi,
+    )
+
+    path = tmp_path / "check.trk"
+    # Voxel centres (z, y, x) = (2, 3, 4) and (2, 3, 5), 2 mm voxels.
+    save_trk_dipy_from_vox_zyx_multi(
+        [[(2, 3, 4), (2, 3, 5)]], path, (10, 10, 10), (2.0, 2.0, 2.0)
+    )
+
+    trk = nib.streamlines.load(str(path))
+    # Voxel centre i sits at i * voxel size, with no half-voxel shift.
+    np.testing.assert_allclose(trk.streamlines[0], [[8, 6, 4], [10, 6, 4]])
