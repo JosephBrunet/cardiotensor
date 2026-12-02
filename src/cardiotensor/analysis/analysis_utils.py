@@ -33,8 +33,6 @@ from astropy import stats
 
 from sklearn.metrics import r2_score
 
-import pyvista as pv
-
 
 def get_septum_point(lv_mask):
     """
@@ -155,25 +153,6 @@ def get_RV_mask(MV, AX, heart_mask, lv_mask):
     rv_flat = rv_mask.ravel()
     rv_flat[~keep] = 0
     rv_mask = rv_flat.reshape(rv_mask.shape)
-
-    # ------------------------------------------------------------
-    """
-    # 3D mesh of mask
-    vol_pad = np.pad(rv_mask.astype(np.uint8), 1, mode='constant')
-    verts, faces, norms, vals = measure.marching_cubes(vol_pad, 0.5)
-
-    faces = np.hstack([np.full((faces.shape[0],1),3), faces]).astype(np.int64)
-    mesh = pv.PolyData(verts, faces)
-
-    # ------------------------------------------------------------
-    # Plot
-    pl = pv.Plotter()
-    pl.add_mesh(mesh, color="lightgray", opacity=0.6)
-
-    pl.add_axes()
-    pl.show_grid()
-    pl.show()
-    """
 
     return rv_mask
 

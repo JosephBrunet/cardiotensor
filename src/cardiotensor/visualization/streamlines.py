@@ -73,21 +73,27 @@ def _streamlines_intersect_mask(
         indices = np.rint((homogeneous @ rasmm_to_voxel.T)[:, :3]).astype(np.int64)
         x, y, z = indices.T
         inside = (
-            (z >= 0) & (z < mask.shape[0]) & (y >= 0) & (y < mask.shape[1])
-            & (x >= 0) & (x < mask.shape[2])
+            (z >= 0)
+            & (z < mask.shape[0])
+            & (y >= 0)
+            & (y < mask.shape[1])
+            & (x >= 0)
+            & (x < mask.shape[2])
         )
         hits.append(bool(np.any(mask[z[inside], y[inside], x[inside]])))
-    print(f"Mask highlight: {sum(hits):,}/{len(hits):,} streamlines intersect {mask_path}")
+    print(
+        f"Mask highlight: {sum(hits):,}/{len(hits):,} streamlines intersect {mask_path}"
+    )
     return hits
 
 
 def visualize_streamlines(
     streamlines_file: str | Path,
     color_by: str = "ha",  # {"ha","ia","az","el","elevation","azimuth"}
-    line_width: float = 4.0,
+    line_width: float | None = None,
     subsample_factor: int = 1,
     filter_min_len: int | None = None,
-    downsample_factor: int = 1,
+    downsample_factor: int | None = None,
     max_streamlines: int | None = None,
     top_clusters: int | None = None,
     crop_bounds: tuple | None = None,  # ((xmin,xmax),(ymin,ymax),(zmin,zmax))
@@ -99,14 +105,10 @@ def visualize_streamlines(
     window_size: tuple[int, int] = (800, 800),
     colormap=None,
     spline_subdiv: int = 2,
-    backend: str = "fury",
     mode: str = "tube",
     background_color: str | tuple[float, float, float] | None = None,
     tube_sides: int = 9,
-    pyvista_opacity: float = 1.0,
-    pyvista_show_axes: bool = True,
-    pyvista_show_bounds: bool = False,
-    pyvista_shadows: bool = False,
+    opacity: float = 1.0,
     random_seed: int | None = None,
     session_path: str | Path | None = None,
     restore_session: bool = True,
@@ -120,9 +122,6 @@ def visualize_streamlines(
 
     Parameters
     ----------
-    backend
-        Rendering backend: "fury" for tractography-oriented interaction or
-        "pyvista" for polished scientific plots and screenshots.
     mode
         "tube" for explicit tube geometry or "line" for faster line rendering.
     """
@@ -169,8 +168,7 @@ def visualize_streamlines(
         cluster_ids = np.asarray(cluster_ids, dtype=np.int64)
         unique_ids, counts = np.unique(cluster_ids, return_counts=True)
         cluster_sizes = {
-            int(cluster_id): int(count)
-            for cluster_id, count in zip(unique_ids, counts)
+            int(cluster_id): int(count) for cluster_id, count in zip(unique_ids, counts)
         }
         if "CLUSTER_SIZE" in streamline_attrs:
             stored_sizes = np.asarray(
@@ -199,8 +197,7 @@ def visualize_streamlines(
         )
         streamlines_xyz = [streamlines_xyz[index] for index in keep]
         attrs = {
-            name: [values[index] for index in keep]
-            for name, values in attrs.items()
+            name: [values[index] for index in keep] for name, values in attrs.items()
         }
 
     highlight_flags = (
@@ -290,82 +287,43 @@ def visualize_streamlines(
         else:
             colormap = cm.viridis
 
-    backend = backend.lower().strip()
     render_mode = mode.lower().strip()
     if render_mode not in {"tube", "line"}:
         raise ValueError("mode must be one of: tube, line")
 
-    if backend == "fury":
-        from cardiotensor.visualization.fury_plotting_streamlines import (
-            show_streamlines,
-        )
+    from cardiotensor.visualization.fury_plotting_streamlines import (
+        show_streamlines,
+    )
 
-        show_streamlines(
-            streamlines_xyz=streamlines_xyz,
-            color_values=color_values,
-            mode=render_mode,
-            line_width=line_width,
-            interactive=interactive,
-            screenshot_path=screenshot_path,
-            video_path=video_path,
-            video_fps=video_fps,
-            video_frames=video_frames,
-            window_size=window_size,
-            downsample_factor=downsample_factor,
-            max_streamlines=max_streamlines,
-            filter_min_len=filter_min_len,
-            subsample_factor=subsample_factor,
-            crop_bounds=crop_bounds,
-            colormap=colormap,
-            background_color=background_color or "black",
-            spline_subdiv=spline_subdiv,
-            tube_sides=tube_sides,
-            color_range=color_range,
-            color_label=color_label,
-            random_seed=random_seed,
-            session_path=session_path,
-            restore_session=restore_session,
-            session_settings=session_settings,
-            streamlines_file=p,
-            opacity=pyvista_opacity,
-            quality=fury_quality,
-            highlight_flags=highlight_flags,
-            other_opacity=other_opacity,
-        )
-    elif backend == "pyvista":
-        if highlight_mask is not None:
-            raise ValueError("--highlight-mask currently requires --backend fury")
-        from cardiotensor.visualization.pyvista_plotting_streamlines import (
-            show_streamlines_pyvista,
-        )
-
-        show_streamlines_pyvista(
-            streamlines_xyz=streamlines_xyz,
-            color_values=color_values,
-            mode=render_mode,
-            line_width=line_width,
-            interactive=interactive,
-            screenshot_path=screenshot_path,
-            video_path=video_path,
-            video_fps=video_fps,
-            video_frames=video_frames,
-            window_size=window_size,
-            downsample_factor=downsample_factor,
-            max_streamlines=max_streamlines,
-            filter_min_len=filter_min_len,
-            subsample_factor=subsample_factor,
-            crop_bounds=crop_bounds,
-            colormap=colormap,
-            background_color=background_color or "white",
-            tube_sides=tube_sides,
-            color_range=color_range,
-            color_label=color_label,
-            opacity=pyvista_opacity,
-            show_axes=pyvista_show_axes,
-            show_bounds=pyvista_show_bounds,
-            shadows=pyvista_shadows,
-            spline_subdiv=spline_subdiv,
-            random_seed=random_seed,
-        )
-    else:
-        raise ValueError("backend must be one of: fury, pyvista")
+    show_streamlines(
+        streamlines_xyz=streamlines_xyz,
+        color_values=color_values,
+        mode=render_mode,
+        line_width=line_width,
+        interactive=interactive,
+        screenshot_path=screenshot_path,
+        video_path=video_path,
+        video_fps=video_fps,
+        video_frames=video_frames,
+        window_size=window_size,
+        downsample_factor=downsample_factor,
+        max_streamlines=max_streamlines,
+        filter_min_len=filter_min_len,
+        subsample_factor=subsample_factor,
+        crop_bounds=crop_bounds,
+        colormap=colormap,
+        background_color=background_color or "black",
+        spline_subdiv=spline_subdiv,
+        tube_sides=tube_sides,
+        color_range=color_range,
+        color_label=color_label,
+        random_seed=random_seed,
+        session_path=session_path,
+        restore_session=restore_session,
+        session_settings=session_settings,
+        streamlines_file=p,
+        opacity=opacity,
+        quality=fury_quality,
+        highlight_flags=highlight_flags,
+        other_opacity=other_opacity,
+    )

@@ -8,7 +8,7 @@ Cardiotensor is a powerful and user-friendly toolkit for analyzing the orientati
 - A WebGPU-compatible graphics driver for FURY visualization
 
 Cardiotensor uses FURY 2 with the PyGfx/WGPU renderer. VTK remains a
-dependency for the PyVista backend and VTK export.
+dependency for VTK export.
 
 Upgrade the package and its dependencies with `python -m pip install --upgrade cardiotensor`.
 

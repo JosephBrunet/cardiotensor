@@ -52,6 +52,7 @@ def _resolve_streamlines_path(input_path: Path) -> Path:
         trk = out_dir / "streamlines.trk"
         if not trk.exists():
             print(f"streamlines.trk not found at: {trk}")
+            print(f"Generate it first with: cardio-generate-streamlines {input_path}")
             sys.exit(1)
         return trk
     if suf == ".trk":
@@ -62,6 +63,8 @@ def _resolve_streamlines_path(input_path: Path) -> Path:
 
 def _apply_session_settings(args, settings: dict, provided_options: set[str]) -> None:
     """Use saved values as defaults while keeping explicit CLI options."""
+    if "--downsample" in provided_options:
+        provided_options = provided_options | {"--downsample-factor"}
     option_map = {
         "color_by": ("color_by", "--color-by"),
         "line_width": ("line_width", "--line-width"),
@@ -72,7 +75,6 @@ def _apply_session_settings(args, settings: dict, provided_options: set[str]) ->
         "top_clusters": ("top_clusters", "--top-clusters"),
         "spline_subdiv": ("spline_subdiv", "--spline-subdiv"),
         "colormap": ("colormap", "--colormap"),
-        "backend": ("backend", "--backend"),
         "mode": ("mode", "--mode"),
         "background_color": ("background_color", "--background-color"),
         "tube_sides": ("tube_sides", "--tube-sides"),
@@ -98,15 +100,6 @@ def _apply_session_settings(args, settings: dict, provided_options: set[str]) ->
             args.width = int(window_size[0])
         if "--height" not in provided_options:
             args.height = int(window_size[1])
-
-    if "--hide-axes" not in provided_options and "show_axes" in settings:
-        args.hide_axes = not bool(settings["show_axes"])
-    if not {"--show-bounds", "--hide-bounds"} & provided_options:
-        args.show_bounds = bool(settings.get("show_bounds", False))
-        args.hide_bounds = False
-    if not {"--shadows", "--no-shadows"} & provided_options:
-        args.shadows = bool(settings.get("shadows", False))
-        args.no_shadows = False
 
 
 def script() -> None:
@@ -149,8 +142,11 @@ def script() -> None:
     parser.add_argument(
         "--line-width",
         type=float,
-        default=4.0,
-        help="Tube radius in tube mode, or screen line width in line mode",
+        default=None,
+        help=(
+            "Tube radius in data units (tube mode) or line width in pixels "
+            "(line mode). Default: 0.4%% of the data size for tubes, 4 px for lines"
+        ),
     )
     parser.add_argument(
         "--subsample",
@@ -162,13 +158,17 @@ def script() -> None:
         "--min-length",
         type=int,
         default=None,
-        help="Filter out streamlines shorter than this number of vertices",
+        help="Filter out streamlines with fewer traced vertices than this (before downsampling)",
     )
     parser.add_argument(
         "--downsample-factor",
+        "--downsample",
         type=int,
-        default=1,
-        help="Keep every Nth vertex along each streamline",
+        default=None,
+        help=(
+            "Keep every Nth vertex along each streamline. Default: automatic, "
+            "so at most 2 million points are drawn"
+        ),
     )
     parser.add_argument(
         "--max-streamlines",
@@ -218,11 +218,15 @@ def script() -> None:
         help="Path to save a PNG screenshot, no file is saved if omitted",
     )
     parser.add_argument(
-        "--highlight-mask", type=Path, default=None,
+        "--highlight-mask",
+        type=Path,
+        default=None,
         help="Binary mask; intersecting streamlines are fully opaque",
     )
     parser.add_argument(
-        "--other-opacity", type=float, default=0.05,
+        "--other-opacity",
+        type=float,
+        default=0.05,
         help="Opacity of streamlines outside --highlight-mask",
     )
     parser.add_argument(
@@ -232,7 +236,7 @@ def script() -> None:
         metavar="PATH",
         help=(
             "Path for an orbit video (e.g. orbit.mp4 or orbit.gif). "
-            "Implies --no-interactive. FURY MP4 uses OpenCV; PyVista MP4 may require imageio-ffmpeg."
+            "Implies --no-interactive. MP4 export uses OpenCV."
         ),
     )
     parser.add_argument(
@@ -252,7 +256,7 @@ def script() -> None:
         type=int,
         default=None,
         help=(
-            "Number of spline segments per streamline; 1 disables "
+            "Spline subdivisions per segment between kept points; 1 disables "
             "smoothing (quality preset default when omitted)"
         ),
     )
@@ -267,12 +271,6 @@ def script() -> None:
         help="Colormap name. By default, choose one from --color-by: helix_angle for HA/IA, viridis for EL, hsv for AZ.",
     )
     parser.add_argument(
-        "--backend",
-        choices=("fury", "pyvista"),
-        default="fury",
-        help="Rendering backend",
-    )
-    parser.add_argument(
         "--mode",
         choices=("tube", "line"),
         default="tube",
@@ -282,7 +280,7 @@ def script() -> None:
         "--background-color",
         type=str,
         default=None,
-        help="Renderer background color. Default: white for PyVista, black for FURY",
+        help="Renderer background color. Default: black",
     )
     parser.add_argument(
         "--tube-sides",
@@ -301,31 +299,6 @@ def script() -> None:
         type=float,
         default=1.0,
         help="Streamline opacity",
-    )
-    parser.add_argument(
-        "--shadows",
-        action="store_true",
-        help="Enable PyVista shadow rendering at startup",
-    )
-    parser.add_argument(
-        "--no-shadows",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--hide-axes",
-        action="store_true",
-        help="Hide the PyVista orientation axes",
-    )
-    parser.add_argument(
-        "--show-bounds",
-        action="store_true",
-        help="Show the PyVista bounds grid at startup",
-    )
-    parser.add_argument(
-        "--hide-bounds",
-        action="store_true",
-        help=argparse.SUPPRESS,
     )
 
     provided_options = {
@@ -415,9 +388,7 @@ def script() -> None:
 
     # Determine color-by
     color_by = args.color_by.strip().lower().replace("-", "_")
-    dpp_lower = {
-        key.lower().replace("-", "_"): key for key in available_dpp
-    }
+    dpp_lower = {key.lower().replace("-", "_"): key for key in available_dpp}
 
     if color_by == "auto":
         if "ha" in dpp_lower:
@@ -477,15 +448,11 @@ def script() -> None:
         "window_size": [args.width, args.height],
         "colormap": args.colormap,
         "spline_subdiv": args.spline_subdiv,
-        "backend": args.backend,
         "mode": args.mode,
         "background_color": args.background_color,
         "tube_sides": args.tube_sides,
         "opacity": args.opacity,
         "quality": args.quality,
-        "show_axes": not args.hide_axes,
-        "show_bounds": args.show_bounds and not args.hide_bounds,
-        "shadows": args.shadows and not args.no_shadows,
         "random_seed": args.random_seed,
     }
 
@@ -508,14 +475,10 @@ def script() -> None:
         window_size=(args.width, args.height),
         colormap=chosen_cmap,
         spline_subdiv=args.spline_subdiv,
-        backend=args.backend,
         mode=args.mode,
         background_color=args.background_color,
         tube_sides=args.tube_sides,
-        pyvista_opacity=args.opacity,
-        pyvista_show_axes=not args.hide_axes,
-        pyvista_show_bounds=args.show_bounds and not args.hide_bounds,
-        pyvista_shadows=args.shadows and not args.no_shadows,
+        opacity=args.opacity,
         random_seed=args.random_seed,
         session_path=args.session,
         restore_session=restore_session,

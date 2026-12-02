@@ -12,7 +12,6 @@ from cardiotensor.scripts.visualize_streamlines import (
 )
 from cardiotensor.visualization import (
     fury_plotting_streamlines,
-    pyvista_plotting_streamlines,
 )
 
 
@@ -204,7 +203,7 @@ def test_cli_asks_before_restoring_default_session(monkeypatch, tmp_path):
 
     for answer, expected_restore, expected_width in (
         ("y", True, 7.0),
-        ("n", False, 4.0),
+        ("n", False, None),
     ):
         captured = {}
         monkeypatch.setattr("builtins.input", lambda prompt, value=answer: value)
@@ -221,54 +220,6 @@ def test_cli_asks_before_restoring_default_session(monkeypatch, tmp_path):
         assert captured["line_width"] == expected_width
 
 
-def test_pyvista_connectivity_is_built_correctly(monkeypatch):
-    class FakePolyData:
-        def __init__(self, points):
-            self.points = points
-            self.lines = None
-            self.point_data = {}
-            self.active_scalars = None
-
-        def set_active_scalars(self, name):
-            self.active_scalars = name
-
-    fake_pyvista = SimpleNamespace(PolyData=FakePolyData)
-    monkeypatch.setattr(
-        pyvista_plotting_streamlines, "_load_pyvista", lambda: fake_pyvista
-    )
-
-    streamlines = [
-        np.array([[0, 0, 0], [1, 0, 0]], dtype=np.float32),
-        np.array([[2, 0, 0], [2, 1, 0], [2, 2, 0]], dtype=np.float32),
-    ]
-    colors = [
-        np.array([10, 20], dtype=np.float32),
-        np.array([30, 40, 50], dtype=np.float32),
-    ]
-
-    poly = pyvista_plotting_streamlines._streamlines_to_polydata(
-        streamlines, colors, "HA"
-    )
-
-    np.testing.assert_array_equal(poly.points, np.concatenate(streamlines))
-    np.testing.assert_array_equal(poly.lines, [2, 0, 1, 3, 2, 3, 4])
-    np.testing.assert_array_equal(poly.point_data["HA"], [10, 20, 30, 40, 50])
-    assert poly.active_scalars == "HA"
-
-
-def test_pyvista_bounds_ignore_empty_streamlines():
-    streamlines = [
-        np.empty((0, 3), dtype=np.float32),
-        np.array([[1, 5, -2], [4, 3, 8]], dtype=np.float32),
-        np.array([[-1, 7, 0], [2, 6, 3]], dtype=np.float32),
-    ]
-
-    mins, maxs = pyvista_plotting_streamlines._compute_streamline_bounds(streamlines)
-
-    np.testing.assert_array_equal(mins, [-1, 3, -2])
-    np.testing.assert_array_equal(maxs, [4, 7, 8])
-
-
 def test_saved_settings_are_defaults_but_cli_options_win():
     args = SimpleNamespace(
         line_width=2.0,
@@ -278,11 +229,6 @@ def test_saved_settings_are_defaults_but_cli_options_win():
         crop_z=None,
         width=800,
         height=800,
-        hide_axes=False,
-        show_bounds=False,
-        hide_bounds=False,
-        shadows=False,
-        no_shadows=False,
     )
     settings = {
         "line_width": 6.0,
@@ -290,9 +236,6 @@ def test_saved_settings_are_defaults_but_cli_options_win():
         "subsample_factor": 4,
         "crop_bounds": [[1, 2], [3, 4], [5, 6]],
         "window_size": [1600, 1000],
-        "show_axes": False,
-        "show_bounds": True,
-        "shadows": True,
     }
 
     _apply_session_settings(args, settings, {"--line-width"})
@@ -301,43 +244,9 @@ def test_saved_settings_are_defaults_but_cli_options_win():
     assert args.subsample == 4
     assert (args.crop_x, args.crop_y, args.crop_z) == ([1, 2], [3, 4], [5, 6])
     assert (args.width, args.height) == (1600, 1000)
-    assert args.hide_axes is True
-    assert args.show_bounds is True
-    assert args.shadows is True
 
     _apply_session_settings(args, settings, set())
     assert args.line_width == 0.25
-
-
-def test_pyvista_subsampling_is_reproducible():
-    streamlines = [
-        np.array([[index, 0, 0], [index, 1, 0]], dtype=np.float32)
-        for index in range(20)
-    ]
-    colors = [np.array([0, 1], dtype=np.float32) for _ in streamlines]
-
-    first, _, _ = pyvista_plotting_streamlines._prepare_streamlines(
-        streamlines,
-        colors,
-        downsample_factor=1,
-        max_streamlines=None,
-        filter_min_len=None,
-        subsample_factor=4,
-        crop_bounds=None,
-        random_seed=1234,
-    )
-    second, _, _ = pyvista_plotting_streamlines._prepare_streamlines(
-        streamlines,
-        colors,
-        downsample_factor=1,
-        max_streamlines=None,
-        filter_min_len=None,
-        subsample_factor=4,
-        crop_bounds=None,
-        random_seed=1234,
-    )
-
-    assert [line[0, 0] for line in first] == [line[0, 0] for line in second]
 
 
 def make_fury_viewer(tmp_path=None, **kwargs):
@@ -417,7 +326,8 @@ def test_fury_spline_subdivision_and_crop_box_rotation():
     from cardiotensor.visualization.fury_support import materials
 
     viewer = make_fury_viewer(spline_subdiv=2)
-    assert viewer.render_lines[0].shape == (3, 3)
+    # 3 points = 2 segments, each split in 2.
+    assert viewer.render_lines[0].shape == (5, 3)
     np.testing.assert_allclose(viewer.actor0.local.position, [0, 0, 0])
     viewer.box_object.local.rotation = la.quat_from_axis_angle((0, 0, 1), np.pi / 4)
     viewer.box_clipping_active = True
@@ -502,5 +412,101 @@ def test_fury_legacy_session_migrates(tmp_path):
 
 def test_fury_smoothing_preserves_scalar_endpoints():
     viewer = make_fury_viewer(spline_subdiv=20)
-    assert len(viewer.render_lines[0]) == 21
+    assert len(viewer.render_lines[0]) == 2 * 20 + 1
     np.testing.assert_allclose(viewer.render_colors[0][[0, -1]], viewer.lut.map([0, 2]))
+
+
+def test_downsample_alias_overrides_saved_session():
+    args = SimpleNamespace(downsample_factor=20)
+    _apply_session_settings(args, {"downsample_factor": 200}, {"--downsample"})
+    assert args.downsample_factor == 20
+
+
+def test_downsample_keeps_endpoints():
+    points = np.arange(22 * 3, dtype=np.float32).reshape(22, 3)
+    result = fury_plotting_streamlines.downsample_streamline(points, 20)
+    np.testing.assert_array_equal(result, points[[0, 20, 21]])
+
+
+def test_all_degenerate_streamlines_report_empty_selection():
+    with pytest.raises(ValueError, match="No streamlines left"):
+        fury_plotting_streamlines.show_streamlines(
+            [np.zeros((1, 3))], [np.zeros(1)], downsample_factor=20
+        )
+
+
+def test_nice_length_rounds_down_to_1_2_5():
+    from cardiotensor.visualization.fury_support import nice_length
+
+    assert [nice_length(v) for v in (0.37, 1, 17.5, 46, 999)] == [0.2, 1, 10, 20, 500]
+
+
+def test_default_line_width_depends_on_mode():
+    points = np.array([[0, 0, 0], [100, 0, 0], [100, 50, 0]], dtype=np.float32)
+    for mode, expected in (("line", 4.0), ("tube", 0.4)):
+        viewer = fury_plotting_streamlines.StreamlineViewer(
+            [points],
+            [np.array([0.0, 1.0, 2.0])],
+            mode,
+            None,
+            (320, 240),
+            fury_plotting_streamlines.ScalarColors("turbo", (0, 2)),
+        )
+        assert viewer.linewidth == pytest.approx(expected)
+
+
+def test_camera_presets_rotate_around_the_streamlines_centre():
+    import pygfx as gfx
+
+    viewer = make_fury_viewer()
+    controller = gfx.TrackballController(viewer.camera)
+    for preset in ("front", "side", "top", "isometric"):
+        viewer._set_camera_preset(preset)
+        state = viewer.camera.get_state()
+        # The point the mouse rotates around, as pygfx computes it.
+        pivot = state["position"] + controller._get_target_vec(state)
+        np.testing.assert_allclose(pivot, viewer.center, atol=1e-5)
+
+
+def test_thickness_keys_work_on_small_data():
+    # Data 0.1 units across (e.g. mm): the automatic tube radius is 0.0004.
+    lines = [
+        np.array([[0, 0, 0], [0, 0, 0.1]], dtype=np.float32) + [dx, 0.0, 0.0]
+        for dx in (0.0, 0.05, 0.1)
+    ]
+    viewer = fury_plotting_streamlines.StreamlineViewer(
+        lines,
+        [np.array([0.0, 1.0])] * 3,
+        "tube",
+        None,
+        (320, 240),
+        fury_plotting_streamlines.ScalarColors("turbo", (0, 1)),
+    )
+    start = viewer.linewidth
+    assert start == pytest.approx(0.004 * 0.1)
+
+    viewer._on_keypress(SimpleNamespace(key="-", modifiers=()))
+    assert viewer.linewidth == pytest.approx(start * 0.8)
+    viewer._on_keypress(SimpleNamespace(key="+", modifiers=()))
+    viewer._on_keypress(SimpleNamespace(key="+", modifiers=()))
+    assert viewer.linewidth == pytest.approx(start * 0.8 * 1.25 * 1.25)
+
+
+def test_spline_smoothing_keeps_long_streamlines_in_shape():
+    # Three turns of a helix with radius 10: smoothing must stay on the helix,
+    # not cut across it with a few long chords.
+    t = np.linspace(0, 6 * np.pi, 200)
+    helix = np.c_[10 * np.cos(t), 10 * np.sin(t), t].astype(np.float32)
+    viewer = fury_plotting_streamlines.StreamlineViewer(
+        [helix],
+        [np.zeros(len(helix))],
+        "line",
+        2,
+        (320, 240),
+        fury_plotting_streamlines.ScalarColors("turbo", (-1, 1)),
+        spline_subdiv=2,
+    )
+    smoothed = viewer.render_lines[0]
+    assert len(smoothed) == (len(helix) - 1) * 2 + 1
+    radius = np.hypot(smoothed[:, 0], smoothed[:, 1])
+    np.testing.assert_allclose(radius, 10, atol=0.05)
