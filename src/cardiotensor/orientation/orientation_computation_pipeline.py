@@ -5,6 +5,7 @@ import shutil
 import time
 import warnings
 from collections.abc import Sequence
+from datetime import datetime, timezone
 from multiprocessing.pool import ThreadPool
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -60,6 +61,38 @@ def _resolve_colormap(colormap: str | None):
             f"Unknown colormap '{colormap}'. Use a valid matplotlib colormap name "
             "or 'helix_angle'."
         ) from err
+
+
+def _vector_run_params(
+    *,
+    volume_path: str | os.PathLike[str],
+    mask_path: str | os.PathLike[str] | None,
+    sigma: float,
+    rho: float,
+    truncate: float,
+    vertical_padding: float | None,
+    use_gpu: bool,
+) -> dict:
+    """Parameters recorded in the vector store so a run can be traced back."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        package_version = version("cardiotensor")
+    except PackageNotFoundError:
+        package_version = None
+    return {
+        "volume_path": str(Path(volume_path).resolve()),
+        "mask_path": str(Path(mask_path).resolve()) if mask_path else None,
+        "sigma": float(sigma),
+        "rho": float(rho),
+        "truncate": float(truncate),
+        "vertical_padding": (
+            float(vertical_padding) if vertical_padding is not None else None
+        ),
+        "use_gpu": bool(use_gpu),
+        "cardiotensor_version": package_version,
+        "last_written_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
 
 
 def _centerline_neighborhood(
@@ -538,7 +571,17 @@ Parameters:
     vector_store = None
     if write_vectors and vector_format == "zarr":
         vector_store = initialize_zarr_vector_field(
-            output_dir, tuple(data_reader.shape)
+            output_dir,
+            tuple(data_reader.shape),
+            params=_vector_run_params(
+                volume_path=volume_path,
+                mask_path=mask_path,
+                sigma=sigma,
+                rho=rho,
+                truncate=truncate,
+                vertical_padding=vertical_padding,
+                use_gpu=use_gpu,
+            ),
         )
 
     if end_index is None:
