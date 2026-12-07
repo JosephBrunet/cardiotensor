@@ -196,21 +196,59 @@ class ZarrVectorFieldStore:
 def initialize_zarr_vector_field(
     output_dir: str | Path,
     volume_shape: tuple[int, int, int],
+    params: dict[str, Any] | None = None,
 ) -> ZarrVectorFieldStore:
     """Create or validate the sharded Zarr vector field for a full volume."""
     return initialize_zarr_vector_store(
-        vector_field_path(output_dir, "zarr"), volume_shape
+        vector_field_path(output_dir, "zarr"), volume_shape, params=params
     )
+
+
+# Parameters that change the vector values. A store whose slices were written
+# with other values must not be resumed with these, or it would mix results.
+ZARR_VECTOR_PARAM_KEYS = ("sigma", "rho", "truncate")
+
+
+def _record_vector_params(group: Any, params: dict[str, Any]) -> None:
+    """Store the run parameters in group.attrs["cardiotensor_params"].
+
+    Raises ValueError when the store already holds completed slices that were
+    computed with a different sigma, rho or truncate.
+    """
+    previous = group.attrs.get("cardiotensor_params")
+    if previous:
+        mismatched = {
+            key: (previous[key], params[key])
+            for key in ZARR_VECTOR_PARAM_KEYS
+            if key in previous
+            and key in params
+            and not np.isclose(float(previous[key]), float(params[key]))
+        }
+        if mismatched and bool(np.any(group["completed"][:])):
+            details = ", ".join(
+                f"{key}: store={old!r}, requested={new!r}"
+                for key, (old, new) in mismatched.items()
+            )
+            raise ValueError(
+                "Existing Zarr vector store was computed with different "
+                f"parameters ({details}). Use another OUTPUT_PATH or delete "
+                "the store before recomputing."
+            )
+    group.attrs["cardiotensor_params"] = params
 
 
 def initialize_zarr_vector_store(
     store_path: str | Path,
     volume_shape: tuple[int, int, int],
+    params: dict[str, Any] | None = None,
 ) -> ZarrVectorFieldStore:
     """Create or validate a Zarr vector store at store_path.
 
     store_path can also be a sub-group of another store, such as
     eigen_vec.ome.zarr/bin8 for a binned copy of the vector field.
+
+    params, when given, is a JSON-serialisable dict of the parameters used to
+    compute the vectors. It is stored in attrs["cardiotensor_params"].
     """
     z_count, height, width = (int(size) for size in volume_shape)
     if min(z_count, height, width) <= 0:
@@ -277,6 +315,8 @@ def initialize_zarr_vector_store(
             }
         )
         _validate_zarr_vector_group(group, volume_shape)
+        if params is not None:
+            _record_vector_params(group, params)
 
     return ZarrVectorFieldStore(store_path, vectors, completed)
 
